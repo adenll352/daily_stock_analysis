@@ -101,7 +101,7 @@ class _InFlightHistoryFetch:
 
 
 _inflight_lock = Lock()
-_inflight_fetches: Dict[Tuple[str, date, Any], List[_InFlightHistoryFetch]] = {}
+_inflight_fetches: Dict[Tuple[str, date, Any, Optional[int], bool], List[_InFlightHistoryFetch]] = {}
 
 
 def _get_fetcher_manager():
@@ -145,16 +145,46 @@ def _history_code_candidates(stock_code: str, stock_identity=None) -> Tuple[List
 _unverified_volume_code: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_unverified_volume_code", default=None,
 )
+_intraday_volume_scope: contextvars.ContextVar[Optional[Tuple[str, Dict[str, Any]]]] = contextvars.ContextVar(
+    "_intraday_volume_scope", default=None,
+)
 
 
 @contextmanager
-def agent_volume_scope(stock_code: str, *, unverified: bool) -> Iterator[None]:
-    """Limit an overlay's volume warning to the current Agent execution."""
+def agent_volume_scope(
+    stock_code: str,
+    *,
+    unverified: bool,
+    intraday_volume_context: Optional[Dict[str, Any]] = None,
+) -> Iterator[None]:
+    """Limit an overlay's volume warning/intraday context to the current Agent execution."""
     token = _unverified_volume_code.set(stock_code if unverified else None)
+    intraday_token = _intraday_volume_scope.set(
+        (stock_code, dict(intraday_volume_context))
+        if isinstance(intraday_volume_context, dict)
+        else None
+    )
     try:
         yield
     finally:
+        _intraday_volume_scope.reset(intraday_token)
         _unverified_volume_code.reset(token)
+
+
+def agent_intraday_volume_context(stock_code: str) -> Optional[Dict[str, Any]]:
+    """Return scoped intraday volume context when ``stock_code`` matches the active Agent scope."""
+    scoped = _intraday_volume_scope.get()
+    if scoped is None:
+        return None
+    scoped_code, ctx = scoped
+    if scoped_code == stock_code:
+        return dict(ctx)
+    from src.agent.tools.execution import get_tool_stock_identity
+
+    _, current = _history_code_candidates(stock_code, get_tool_stock_identity(stock_code))
+    if current == _history_code_candidates(scoped_code)[1]:
+        return dict(ctx)
+    return None
 
 
 def agent_volume_unverified(stock_code: str) -> bool:
@@ -203,15 +233,13 @@ def _bar_date(bar: Any) -> date:
 
 def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
     """Verify the exchange cutoff even when a provider ignores the requested end date."""
-    from data_provider.base import normalize_stock_code
     from src.core.candlestick_patterns import _coerce_bar_date as parse_date, _is_explicitly_unclosed_row
+    from src.core.intraday_volume import resolve_agent_tool_market
     from src.core.trading_calendar import (
-        build_market_phase_context, get_market_for_stock, resolve_pattern_closed_through,
+        build_market_phase_context, resolve_pattern_closed_through,
     )
 
-    market = get_market_for_stock(normalize_stock_code(stock_code))
-    if not market and stock_code.strip().lower().startswith(("sh", "sz", "csi")):
-        market = "cn"
+    market = resolve_agent_tool_market(stock_code)
     if not market or "date" not in df.columns:
         return df.iloc[:0]
     cutoff = resolve_pattern_closed_through(
@@ -224,7 +252,13 @@ def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
         and day <= cutoff and not _is_explicitly_unclosed_row(row, df.columns)
         for row in df.to_dict(orient="records")
     ]
-    return df if all(keep) else df.loc[keep]
+    closed = df if all(keep) else df.loc[keep]
+    if "missing_close_dates" in df.attrs:
+        closed = closed.copy()
+        closed.attrs["missing_close_dates"] = frozenset(
+            day for day in df.attrs["missing_close_dates"] if day <= cutoff
+        )
+    return closed
 
 
 def cached_daily_frame(bars: list) -> pd.DataFrame:
@@ -246,24 +280,47 @@ def cached_daily_frame(bars: list) -> pd.DataFrame:
     return frame
 
 
-def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None) -> Tuple[Optional[str], list]:
+def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None,
+                      minimum=None, *, days=60, contiguous=False):
+    from data_provider.base import (
+        daily_history_rank,
+        latest_valid_daily_date,
+        usable_daily_count,
+    )
+
     candidates, normalized_code = _history_code_candidates(stock_code, stock_identity)
-    best_code = None
-    best_bars = []
+    best_frame = None
     best_key = None
+    best_count = 0
+    best_date = date.min
 
     for candidate in candidates:
-        bars = list(db.get_data_range(candidate, start, end) or [])
+        if contiguous and hasattr(type(db), "get_data_range_with_close_gaps"):
+            bars, gaps = db.get_data_range_with_close_gaps(candidate, start, end)
+            bars = list(bars or [])
+        else:
+            bars = list(db.get_data_range(candidate, start, end) or [])
+            gaps = None
         if not bars:
             continue
-        latest_date = max(_bar_date(bar) for bar in bars)
-        key = (latest_date, len(bars), candidate == normalized_code)
+        frame = cached_daily_frame(bars)
+        if contiguous:
+            if gaps is not None:
+                frame.attrs["missing_close_dates"] = frozenset(gaps)
+            elif hasattr(type(db), "get_daily_close_gaps"):
+                frame.attrs["missing_close_dates"] = db.get_daily_close_gaps(candidate, start, end)
+        latest_date = (
+            latest_valid_daily_date(frame, days, end, contiguous)
+            if minimum
+            else max(_bar_date(bar) for bar in bars)
+        )
+        count = usable_daily_count(frame, days, end, contiguous) if minimum else len(bars)
+        key = (daily_history_rank(latest_date, count, minimum), candidate == normalized_code)
         if best_key is None or key > best_key:
             best_key = key
-            best_code = candidate
-            best_bars = bars
+            best_frame, best_count, best_date = frame, count, latest_date
 
-    return best_code, best_bars
+    return best_frame, best_count, best_date
 
 
 def load_history_df(
@@ -272,6 +329,7 @@ def load_history_df(
     target_date: Optional[date] = None,
     *,
     min_records: Optional[int] = None,
+    contiguous: bool = False,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     """Load K-line history, DB first with DataFetcherManager fallback.
 
@@ -295,21 +353,30 @@ def load_history_df(
         end = frozen if frozen else date.today()
 
     # Calendar-day buffer: ~1.8x trading days + margin for long holidays
-    start = end - timedelta(days=int(days * 1.8) + 10)
+    try:
+        start = end - timedelta(days=int(days * 1.8) + 10)
+    except OverflowError:
+        return None, "none"
     db_df: Optional[pd.DataFrame] = None
     db_latest_date = date.min
+    db_count = 0
+    from data_provider.base import (
+        daily_history_rank,
+        latest_valid_daily_date,
+        usable_daily_count,
+    )
+
+    minimum = min(days, min_records) if min_records is not None else None
 
     # --- 1. DB lookup (canonical code, then prefix-stripped fallback) ------
     try:
         db = get_db()
-        _code, bars = _select_best_bars(db, stock_code, start, end, identity)
+        db_df, db_count, db_latest_date = _select_best_bars(
+            db, stock_code, start, end, identity, minimum, days=days, contiguous=contiguous,
+        )
         min_threshold = min_records if min_records is not None else _CACHE_MIN_RECORDS
         required_records = max(min(days, min_threshold), 1)
-        latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
-        if bars:
-            db_df = cached_daily_frame(bars)
-            db_latest_date = latest_date
-        if bars and latest_date >= end and len(bars) >= required_records:
+        if db_df is not None and db_latest_date >= end and db_count >= required_records:
             logger.debug(
                 "load_history_df(%s): %d bars from DB (requested %d)",
                 stock_code, len(db_df), days,
@@ -335,9 +402,16 @@ def load_history_df(
         if identity is not None
         else None
     )
-    flight_key = (normalized_code, end, target_scope)
+    # Ranked requests (min_records) evaluate providers over df.tail(days), so a
+    # larger in-flight window can accept a source that fails a shorter window.
+    # Reuse larger windows only for unranked reads; keep same-window sharing for all.
+    flight_key = (normalized_code, end, target_scope, minimum, contiguous)
 
     fallback_kwargs = {}
+    if contiguous:
+        fallback_kwargs["contiguous"] = True
+    if min_records is not None:
+        fallback_kwargs["min_records"] = min(days, min_records)
     if identity is not None:
         fallback_kwargs["analysis_target"] = analysis_target
 
@@ -351,9 +425,12 @@ def load_history_df(
         if fetched_df is not None and not fetched_df.empty and "date" in fetched_df.columns:
             parsed_dates = pd.to_datetime(fetched_df["date"], errors="coerce").dt.date
             if bool((parsed_dates.notna() & (parsed_dates > end)).any()):
+                attrs = dict(getattr(fetched_df, "attrs", {}))
                 fetched_df = fetched_df[
                     parsed_dates.isna() | (parsed_dates <= end)
                 ].reset_index(drop=True)
+                if attrs:
+                    fetched_df.attrs.update(attrs)
         return fetched_df, fetched_source
 
     df: Optional[pd.DataFrame] = None
@@ -373,7 +450,8 @@ def load_history_df(
                     (
                         item
                         for item in entries
-                        if item.manager is manager and item.days >= days
+                        if item.manager is manager
+                        and (item.days == days if minimum else item.days >= days)
                     ),
                     None,
                 )
@@ -447,13 +525,51 @@ def load_history_df(
         if df is not None and not df.empty:
             fetched_latest_date = date.min
             if "date" in df.columns:
-                parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
-                valid_dates = parsed_dates.dropna()
+                from src.core.intraday_volume import normalize_daily_bar_dates, resolve_agent_tool_market
+                from src.core.trading_calendar import (
+                    build_market_phase_context,
+                    get_market_now,
+                    is_session_daily_bar_unclosed,
+                    resolve_pattern_closed_through,
+                )
+
+                norm_dates = normalize_daily_bar_dates(df["date"])
+                valid_dates = norm_dates.dropna()
                 if not valid_dates.empty:
-                    fetched_latest_date = valid_dates.max()
+                    fetched_latest_date = valid_dates.iloc[-1].date() if len(valid_dates) == 1 else max(ts.date() for ts in valid_dates)
+                mkt = resolve_agent_tool_market(stock_code, analysis_target=analysis_target)
+                if mkt:
+                    mkt_now = get_market_now(mkt)
+                    if is_session_daily_bar_unclosed(mkt, market_now=mkt_now):
+                        cal_cutoff = resolve_pattern_closed_through(
+                            build_market_phase_context(market=mkt, current_time=mkt_now),
+                            frozen_target=get_frozen_target_date(),
+                        )
+                        max_closed = mkt_now.date() - timedelta(days=1)
+                        if cal_cutoff is not None and cal_cutoff < max_closed:
+                            max_closed = cal_cutoff
+                        unclosed_mask = norm_dates.notna() & (norm_dates.dt.date > max_closed)
+                        if bool(unclosed_mask.any()):
+                            df = df.copy()
+                            existing_partial = (
+                                df["is_partial_bar"].fillna(False).astype(bool)
+                                if "is_partial_bar" in df.columns
+                                else pd.Series(False, index=df.index)
+                            )
+                            df["is_partial_bar"] = existing_partial | unclosed_mask
+                            if "volume_ratio" in df.columns:
+                                vr_list = [
+                                    None if is_unc else finite_volume_ratio(val)
+                                    for val, is_unc in zip(df["volume_ratio"].tolist(), unclosed_mask.tolist())
+                                ]
+                                df["volume_ratio"] = pd.Series(vr_list, index=df.index, dtype=object)
+            if minimum:
+                fetched_latest_date = latest_valid_daily_date(df, days, end, contiguous)
+            count = usable_daily_count(df, days, end, contiguous) if minimum else len(df)
             if not df.empty and (
                 db_df is None
-                or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
+                or daily_history_rank(fetched_latest_date, count, minimum)
+                >= daily_history_rank(db_latest_date, db_count, minimum)
             ):
                 return df, source
     except CancelledError:
